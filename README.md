@@ -428,7 +428,7 @@ graph TD
 
 | Decision | Choice | Rationale |
 | :--- | :--- | :--- |
-| **Chunking** | Fixed 4 MiB (default) or FastCDC (`--chunker fastcdc`, alias `rabin`) | Fixed for predictable I/O; FastCDC (64-bit Gear hash + dual normalized masks) for shift-resilient dedup |
+| **Chunking** | Fixed 4 MiB (default) or FastCDC (`--chunker fastcdc`, legacy alias `rabin`) | Fixed for predictable I/O; FastCDC (64-bit Gear hash + dual normalized masks) for shift-resilient dedup |
 | **Compression** | Zstd (default), Zlib, or None inside `SHRD` v1 envelope | Runtime selectable; self-describing per-chunk header allows safe dedup across compression changes |
 | **Hashing** | Blake3 | SIMD-accelerated cryptographic hashing for content addressing and Merkle roots |
 | **Signatures** | Ed25519 | Fast, compact 64-byte signatures with key rotation chains and trust anchors |
