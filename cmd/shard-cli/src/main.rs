@@ -9,6 +9,13 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
+    #[arg(
+        global = true,
+        short = 'C',
+        long = "directory",
+        help = "Run as if shard was started in <DIRECTORY>"
+    )]
+    directory: Option<PathBuf>,
     #[arg(global = true, long, default_value = "plain", value_parser = ["plain", "json"])]
     log_format: String,
     #[arg(
@@ -33,8 +40,8 @@ enum Commands {
         compression: String,
         #[arg(
             long,
-            default_value = "fixed",
-            help = "Chunking strategy: fixed or fastcdc (legacy alias: rabin)"
+            default_value = "fastcdc",
+            help = "Chunking strategy: fastcdc (default) or fixed (legacy alias: rabin)"
         )]
         chunker: String,
         #[arg(long)]
@@ -48,6 +55,18 @@ enum Commands {
         passphrase: Option<String>,
     },
     Add {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a tracked file from the working tree and stage its deletion
+    Rm {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unstage a file from the index
+    Unstage {
         path: PathBuf,
         #[arg(long)]
         json: bool,
@@ -332,6 +351,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(ref dir) = cli.directory {
+        env::set_current_dir(dir)?;
+    }
+
     match &cli.command {
         Commands::Init {
             private,
@@ -357,8 +380,34 @@ async fn main() -> Result<()> {
             )?;
         }
         Commands::Add { path, json } => {
-            let current_dir = env::current_dir()?;
-            shard_core::add(&current_dir, path, *json)?;
+            let cwd = env::current_dir()?;
+            let repo_root = discover_repo_root()?;
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                cwd.join(path)
+            };
+            shard_core::add(&repo_root, &resolved, *json)?;
+        }
+        Commands::Rm { path, json } => {
+            let cwd = env::current_dir()?;
+            let repo_root = discover_repo_root()?;
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                cwd.join(path)
+            };
+            shard_core::rm(&repo_root, &resolved, *json)?;
+        }
+        Commands::Unstage { path, json } => {
+            let cwd = env::current_dir()?;
+            let repo_root = discover_repo_root()?;
+            let resolved = if path.is_absolute() {
+                path.clone()
+            } else {
+                cwd.join(path)
+            };
+            shard_core::unstage(&repo_root, &resolved, *json)?;
         }
         Commands::Commit {
             message,
@@ -601,4 +650,20 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Walk upward from the current working directory to locate the nearest `.shard`
+/// repository root, falling back to `env::current_dir()` if none is found.
+fn discover_repo_root() -> Result<PathBuf> {
+    let cwd = env::current_dir()?;
+    let mut cur = cwd.as_path();
+    loop {
+        if cur.join(".shard").is_dir() {
+            return Ok(cur.to_path_buf());
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return Ok(cwd),
+        }
+    }
 }

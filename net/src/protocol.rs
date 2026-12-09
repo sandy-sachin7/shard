@@ -60,6 +60,8 @@ pub enum ShardRequest {
     Authenticate { public_key: Vec<u8> },
     /// Respond to an auth challenge with our signature over the domain-separated challenge.
     AuthAnswer { signature: Vec<u8> },
+    /// Ask peer which of these object IDs it is missing (have/want push dedup).
+    HaveObjects(Vec<String>),
 }
 
 /// Announcement payload for Gossipsub pubsub messages on the `shard:ann` topic.
@@ -99,6 +101,8 @@ pub enum ShardResponse {
     AuthAnswer { success: bool },
     /// Peer rate limit exceeded; caller should back off and retry after `retry_after_ms`.
     RateLimited { retry_after_ms: u64 },
+    /// Response to `HaveObjects`: subset of requested IDs that the peer does not have.
+    MissingObjects(Vec<String>),
 }
 
 #[cfg(test)]

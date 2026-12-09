@@ -146,6 +146,6 @@ pub use repo::{
     add, branch_create, branch_delete, branch_list, checkout, checkout_with_fault, commit,
     config_get, config_set, diff, get_metrics, health, init, init_with_passphrase, key_list,
     key_rotate, key_verify, log_cmd, log_entries, merge, prune, recover, recover_checkout_journal,
-    status, status_snapshot, tag_add, tag_list, verify, verify_with_options, CheckoutFault,
-    LogEntry, StatusSnapshot,
+    rm, status, status_snapshot, tag_add, tag_list, unstage, verify, verify_with_options,
+    CheckoutFault, LogEntry, StatusSnapshot,
 };

@@ -173,7 +173,8 @@ fn request_byte_cost(request: &shard_net::protocol::ShardRequest) -> u64 {
         shard_net::protocol::ShardRequest::GetChunk(_) => 4 * 1024 * 1024,
         shard_net::protocol::ShardRequest::GetManifest(_) => 64 * 1024,
         shard_net::protocol::ShardRequest::Authenticate { .. }
-        | shard_net::protocol::ShardRequest::AuthAnswer { .. } => 4096,
+        | shard_net::protocol::ShardRequest::AuthAnswer { .. }
+        | shard_net::protocol::ShardRequest::HaveObjects(_) => 4096,
     }
 }
 
@@ -286,6 +287,10 @@ impl shard_net::p2p::ShardContentProvider for RepoProvider {
     fn get_chunk(&self, id: &str) -> Option<Vec<u8>> {
         validate_object_id(id).ok()?;
         self.store.get_chunk(id).ok()
+    }
+
+    fn has_object(&self, id: &str) -> bool {
+        validate_object_id(id).is_ok() && self.store.has_chunk(id)
     }
 
     fn put_chunk(&mut self, id: &str, data: &[u8]) -> bool {
@@ -1371,8 +1376,53 @@ pub async fn push(path: &Path, peer: &str, json: bool) -> Result<()> {
     node.request_authenticate(&multiaddr, peer_id, public_key, &keypair.signing_key)
         .await?;
 
-    // Stream each object directly from the store one at a time
-    for id in &object_ids {
+    // Have/want negotiation: ask peer which objects it is missing in batches of 512
+    // so we skip uploading chunks the peer already owns. Intersect peer replies against
+    // the requested batch so a malicious peer can never request arbitrary store objects.
+    let mut missing_ids: Vec<String> = Vec::new();
+    let mut seen_missing: HashSet<String> = HashSet::new();
+    let mut negotiated = true;
+    for batch in object_ids.chunks(512) {
+        let batch_allowed: HashSet<&str> = batch.iter().map(String::as_str).collect();
+        match node
+            .request_missing_objects(&multiaddr, peer_id, batch.to_vec())
+            .await
+        {
+            Ok(missing) => {
+                for id in missing {
+                    if batch_allowed.contains(id.as_str()) && seen_missing.insert(id.clone()) {
+                        missing_ids.push(id);
+                    }
+                }
+            }
+            Err(e) => {
+                debug!(
+                    "HaveObjects negotiation unavailable ({}), pushing all objects",
+                    e
+                );
+                negotiated = false;
+                break;
+            }
+        }
+    }
+    let to_push: Vec<String> = if negotiated {
+        if !json {
+            let skipped = object_ids.len().saturating_sub(missing_ids.len());
+            if skipped > 0 {
+                println!(
+                    "Skipped {} objects already on peer; uploading {} missing objects...",
+                    skipped,
+                    missing_ids.len()
+                );
+            }
+        }
+        missing_ids
+    } else {
+        object_ids.clone()
+    };
+
+    // Stream each missing object directly from the store one at a time
+    for id in &to_push {
         let data = match extra_objects.get(id) {
             Some(data) => data.clone(),
             None => store.get_chunk(id)?,

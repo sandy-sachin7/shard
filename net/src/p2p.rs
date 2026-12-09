@@ -173,6 +173,9 @@ impl Node {
 pub trait ShardContentProvider {
     fn get_manifest(&self, id: &str) -> Option<Vec<u8>>;
     fn get_chunk(&self, id: &str) -> Option<Vec<u8>>;
+    fn has_object(&self, id: &str) -> bool {
+        self.get_chunk(id).is_some()
+    }
     fn put_chunk(&mut self, id: &str, data: &[u8]) -> bool;
     /// Verify that `signature` over the domain-separated `challenge_payload` was produced
     /// by the holder of `public_key` AND (when auth is required) that `public_key` is authorized.
@@ -373,6 +376,27 @@ impl Node {
                         ShardResponse::AuthDenied
                     },
                 );
+            }
+            ShardRequest::HaveObjects(ids) => {
+                if provider.auth_required() && !self.peer_is_authorized(peer, provider) {
+                    let _ = self
+                        .swarm
+                        .behaviour_mut()
+                        .request_response
+                        .send_response(channel, ShardResponse::AuthDenied);
+                    return;
+                }
+                const MAX_HAVE_BATCH: usize = 1024;
+                let missing: Vec<String> = ids
+                    .into_iter()
+                    .take(MAX_HAVE_BATCH)
+                    .filter(|id| is_valid_object_id(id) && !provider.has_object(id))
+                    .collect();
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .request_response
+                    .send_response(channel, ShardResponse::MissingObjects(missing));
             }
         }
     }
@@ -1087,6 +1111,66 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// Query peer for which object IDs in `ids` it is missing (have/want push dedup).
+    pub async fn request_missing_objects(
+        &mut self,
+        multiaddr: &libp2p::Multiaddr,
+        peer: PeerId,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_connected(multiaddr, peer).await?;
+        let rid = self
+            .swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer, ShardRequest::HaveObjects(ids));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("HaveObjects request timed out to {}", peer);
+            }
+            let event = tokio::time::timeout(remaining, self.swarm.select_next_some())
+                .await
+                .map_err(|_| anyhow::anyhow!("HaveObjects request timed out to {}", peer))?;
+            match event {
+                SwarmEvent::Behaviour(ShardBehaviourEvent::RequestResponse(
+                    request_response::Event::Message {
+                        message:
+                            request_response::Message::Response {
+                                request_id,
+                                response,
+                            },
+                        ..
+                    },
+                )) if request_id == rid => match response {
+                    ShardResponse::MissingObjects(missing) => return Ok(missing),
+                    ShardResponse::AuthDenied => {
+                        anyhow::bail!("Authentication denied by peer during HaveObjects");
+                    }
+                    other => {
+                        anyhow::bail!("Unexpected response to HaveObjects: {:?}", other);
+                    }
+                },
+                SwarmEvent::Behaviour(ShardBehaviourEvent::RequestResponse(
+                    request_response::Event::OutboundFailure {
+                        peer: p,
+                        request_id,
+                        error,
+                        ..
+                    },
+                )) if p == peer && request_id == rid => {
+                    anyhow::bail!("HaveObjects outbound failure to {}: {:?}", peer, error);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn subscribe(&mut self, topic: &gossipsub::IdentTopic) -> Result<()> {

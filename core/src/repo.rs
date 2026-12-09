@@ -259,8 +259,9 @@ pub(crate) fn add_file(
         let mut need_write = true;
         let mut overwrite = false;
         if store.has_chunk(&hash_hex) {
-            if let Ok(existing) = store.get_chunk(&hash_hex) {
-                if let Some(hdr) = chunk_codec::parse_header(&existing) {
+            // Peek only the 8-byte SHRD header instead of reading the entire 4 MiB chunk.
+            if let Ok(existing_hdr) = store.peek_chunk_header(&hash_hex, 8) {
+                if let Some(hdr) = chunk_codec::parse_header(&existing_hdr) {
                     if hdr.encrypted == want_encrypted {
                         // Self-describing envelope already matches privacy mode; decode
                         // automatically reads its own compression flag — safe dedup hit!
@@ -1216,7 +1217,9 @@ pub fn diff(path: &Path, commit_a: &str, commit_b: Option<&str>, json: bool) -> 
                     let cb =
                         reconstruct_file_bounded(&store, mb, cipher.as_ref(), MAX_TEXT_DIFF_BYTES)?;
                     match (ca, cb) {
-                        (Some(content_a), Some(content_b)) => {
+                        (Some(content_a), Some(content_b))
+                            if !is_binary_bytes(&content_a) && !is_binary_bytes(&content_b) =>
+                        {
                             let text_a = String::from_utf8_lossy(&content_a);
                             let text_b = String::from_utf8_lossy(&content_b);
                             if json {
@@ -1989,6 +1992,7 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
 
         let store = Store::open(&shard_dir)?;
         let mut deleted = Vec::new();
+        let mut modified = Vec::new();
         let tracked_names: HashSet<String> = if let Some(head) = &commit_id {
             let mut names = HashSet::new();
             if let Ok(commit) = load_commit(&store, head) {
@@ -1997,7 +2001,14 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
                         if let Ok(manifest) = metadata::deserialize::<FileManifest>(&data) {
                             let file_path = path.join(&manifest.name);
                             if !file_path.exists() {
-                                deleted.push(manifest.name.clone());
+                                if !index.removed.contains(&manifest.name) {
+                                    deleted.push(manifest.name.clone());
+                                }
+                            } else if !index.files.contains_key(&manifest.name)
+                                && !index.removed.contains(&manifest.name)
+                                && is_tracked_file_modified(&file_path, &manifest)
+                            {
+                                modified.push(manifest.name.clone());
                             }
                             names.insert(manifest.name);
                         }
@@ -2009,6 +2020,14 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
             HashSet::new()
         };
         deleted.sort();
+        modified.sort();
+
+        if !json && !porcelain && !modified.is_empty() {
+            println!("\nModified files:");
+            for name in &modified {
+                println!("  {} (modified)", name);
+            }
+        }
 
         if !json && !porcelain && !deleted.is_empty() {
             println!("\nDeleted files:");
@@ -2062,6 +2081,12 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
             for name in &staged {
                 println!("A  {}", name);
             }
+            for name in &index.removed {
+                println!("D  {}", name);
+            }
+            for name in &modified {
+                println!(" M {}", name);
+            }
             for name in &deleted {
                 println!(" D {}", name);
             }
@@ -2077,6 +2102,8 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
                 serde_json::to_string(&serde_json::json!({
                     "commit": commit_id,
                     "staged": staged,
+                    "staged_removed": index.removed,
+                    "modified": modified,
                     "deleted": deleted,
                     "untracked": untracked,
                 }))?
@@ -2084,6 +2111,142 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Sniff whether a byte slice is binary (contains NUL byte or invalid UTF-8 in the first 8 KiB).
+fn is_binary_bytes(data: &[u8]) -> bool {
+    let sample = &data[..data.len().min(8192)];
+    if sample.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(sample) {
+        Ok(_) => false,
+        Err(e) => e.error_len().is_some(),
+    }
+}
+
+/// Detect whether a tracked file in the working tree differs from its committed manifest.
+/// Fast path checks file size; for same-size single-chunk files verifies BLAKE3 hash.
+fn is_tracked_file_modified(file_path: &Path, manifest: &FileManifest) -> bool {
+    let Ok(meta) = fs::metadata(file_path) else {
+        return false;
+    };
+    if meta.len() != manifest.size {
+        return true;
+    }
+    if manifest.chunks.len() == 1 && meta.len() <= 64 * 1024 * 1024 {
+        if let Ok(mut f) = fs::File::open(file_path) {
+            let mut hasher = blake3::Hasher::new();
+            if std::io::copy(&mut f, &mut hasher).is_ok() {
+                return hasher.finalize().to_hex().as_str() != manifest.chunks[0].as_str();
+            }
+        }
+    }
+    false
+}
+
+/// Stage removal of a tracked file (`shard rm <path>`), removing it from the working tree
+/// if present and recording it in `Index.removed` for the next commit.
+pub fn rm(path: &Path, target: &Path, json: bool) -> Result<()> {
+    crate::with_write_op(path, "rm", || {
+        let shard_dir = path.join(".shard");
+        if !shard_dir.exists() {
+            return Err(ShardError::NotARepo.into());
+        }
+        let config = crate::load_config(&shard_dir)?;
+        let fmt = MetadataFormat::from_config(&config);
+        let rel = normalize_repo_target(path, target)?;
+        let full = safe_repo_join(path, &rel)?;
+
+        let mut index = Index::load(&shard_dir.join("index"), &fmt)?;
+        let is_staged = index.files.contains_key(&rel);
+        let is_tracked = if let Some(head_id) = branch::resolve_head(&shard_dir)?.1 {
+            let store = Store::open(&shard_dir)?;
+            load_commit(&store, &head_id)
+                .map(|c| {
+                    c.manifests.iter().any(|mid| {
+                        store
+                            .get_chunk(mid)
+                            .ok()
+                            .and_then(|d| metadata::deserialize::<FileManifest>(&d).ok())
+                            .is_some_and(|m| m.name == rel)
+                    })
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !is_staged && !is_tracked {
+            anyhow::bail!("path '{}' is not tracked or staged", rel);
+        }
+
+        index.files.remove(&rel);
+        if is_tracked && !index.removed.contains(&rel) {
+            index.removed.push(rel.clone());
+        }
+        index.save(&shard_dir.join("index"), &fmt)?;
+
+        if full.is_file() {
+            fs::remove_file(&full)?;
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "removed": rel }))?
+            );
+        } else {
+            println!("Removed '{}'", rel);
+        }
+        Ok(())
+    })
+}
+
+/// Unstage a file from the index (`shard unstage <path>`), clearing both staged adds and removals.
+pub fn unstage(path: &Path, target: &Path, json: bool) -> Result<()> {
+    crate::with_write_op(path, "unstage", || {
+        let shard_dir = path.join(".shard");
+        if !shard_dir.exists() {
+            return Err(ShardError::NotARepo.into());
+        }
+        let config = crate::load_config(&shard_dir)?;
+        let fmt = MetadataFormat::from_config(&config);
+        let rel = normalize_repo_target(path, target)?;
+        let mut index = Index::load(&shard_dir.join("index"), &fmt)?;
+        let was_staged = index.files.remove(&rel).is_some();
+        let before = index.removed.len();
+        index.removed.retain(|r| r != &rel);
+        let was_removed = index.removed.len() != before;
+        if !was_staged && !was_removed {
+            anyhow::bail!("'{}' is not staged", rel);
+        }
+        index.save(&shard_dir.join("index"), &fmt)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({ "unstaged": rel }))?
+            );
+        } else {
+            println!("Unstaged '{}'", rel);
+        }
+        Ok(())
+    })
+}
+
+fn normalize_repo_target(repo_root: &Path, target: &Path) -> Result<String> {
+    if target.is_absolute() {
+        let rel = target.strip_prefix(repo_root).map_err(|_| {
+            anyhow::anyhow!("path '{}' is outside repository root", target.display())
+        })?;
+        let s = rel.to_string_lossy().replace('\\', "/");
+        crate::fs_util::validate_relative_components(&s)?;
+        return Ok(s);
+    }
+    let s = target.to_string_lossy().replace('\\', "/");
+    if s.is_empty() {
+        anyhow::bail!("path cannot be empty");
+    }
+    crate::fs_util::validate_relative_components(&s)?;
+    Ok(s)
 }
 
 pub fn config_get(path: &Path, key: Option<&str>) -> Result<()> {

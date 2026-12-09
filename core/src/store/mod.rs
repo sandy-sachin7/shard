@@ -55,6 +55,16 @@ impl Store {
         }
     }
 
+    /// Peek only the leading `SHRD` header bytes of a stored chunk (8 bytes on `FlatStore`),
+    /// avoiding a full 4 MiB blob read on dedup hits.
+    pub fn peek_chunk_header(&self, hash_hex: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        match self {
+            Store::Flat(s) => s.peek_chunk_header(hash_hex, max_bytes),
+            Store::Sled(s) => s.get_chunk(hash_hex),
+            Store::Sqlite(s) => s.get_chunk(hash_hex),
+        }
+    }
+
     pub fn has_chunk(&self, hash_hex: &str) -> bool {
         match self {
             Store::Flat(s) => s.has_chunk(hash_hex),

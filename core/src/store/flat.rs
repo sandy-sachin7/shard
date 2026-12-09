@@ -51,6 +51,17 @@ impl FlatStore {
         Ok(fs::read(path)?)
     }
 
+    /// Read only the first `max_bytes` (e.g. 8-byte `SHRD` header) of an existing chunk
+    /// without loading the entire 4 MiB blob into memory on dedup hits.
+    pub fn peek_chunk_header(&self, hash_hex: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let path = self.object_path(hash_hex)?;
+        let file = fs::File::open(path)?;
+        let mut buf = Vec::with_capacity(max_bytes);
+        file.take(max_bytes as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
     pub fn has_chunk(&self, hash_hex: &str) -> bool {
         self.object_path(hash_hex)
             .map(|p| p.exists())
