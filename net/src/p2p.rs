@@ -850,6 +850,13 @@ impl Node {
                             ShardResponse::NotFound => {
                                 anyhow::bail!("Object not found: {}", original_id);
                             }
+                            ShardResponse::RateLimited { retry_after_ms } => {
+                                anyhow::bail!(
+                                    "Rate limited by peer for {} (retry after {}ms)",
+                                    original_id,
+                                    retry_after_ms
+                                );
+                            }
                             _ => {
                                 anyhow::bail!("Unexpected response for: {}", original_id);
                             }
@@ -891,6 +898,195 @@ impl Node {
                 _ => {}
             }
         }
+    }
+
+    /// Send an explicit retryable `RateLimited` response instead of silently dropping the channel.
+    pub fn send_rate_limited(
+        &mut self,
+        channel: request_response::ResponseChannel<ShardResponse>,
+        retry_after_ms: u64,
+    ) {
+        let _ = self
+            .swarm
+            .behaviour_mut()
+            .request_response
+            .send_response(channel, ShardResponse::RateLimited { retry_after_ms });
+    }
+
+    /// Bounded-concurrency streaming request pipeline. Keeps at most `max_in_flight`
+    /// requests active simultaneously, invokes `on_item` immediately as each response
+    /// arrives (so callers can verify and flush to disk without buffering all chunks
+    /// in RAM), and retries `RateLimited` responses with bounded exponential backoff.
+    pub async fn request_stream<F>(
+        &mut self,
+        multiaddr: &libp2p::Multiaddr,
+        peer: PeerId,
+        requests: Vec<(String, ShardRequest)>,
+        max_in_flight: usize,
+        mut on_item: F,
+    ) -> Result<()>
+    where
+        F: FnMut(String, Vec<u8>) -> Result<()>,
+    {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        self.ensure_connected(multiaddr, peer).await?;
+
+        let window = max_in_flight.max(1);
+        let mut pending: std::collections::VecDeque<(String, ShardRequest, u32)> = requests
+            .into_iter()
+            .map(|(id, req)| (id, req, 0u32))
+            .collect();
+        let mut delayed: Vec<(tokio::time::Instant, String, ShardRequest, u32)> = Vec::new();
+        let mut in_flight: HashMap<
+            request_response::OutboundRequestId,
+            (String, ShardRequest, u32),
+        > = HashMap::with_capacity(window);
+
+        const MAX_RATE_LIMIT_RETRIES: u32 = 8;
+        const IDLE_TIMEOUT_SECS: u64 = 60;
+        let mut last_activity = tokio::time::Instant::now();
+
+        while !pending.is_empty() || !delayed.is_empty() || !in_flight.is_empty() {
+            // Promote any delayed retry items whose backoff has elapsed.
+            let now = tokio::time::Instant::now();
+            let mut i = 0;
+            while i < delayed.len() {
+                if delayed[i].0 <= now {
+                    let (_, id, req, attempts) = delayed.swap_remove(i);
+                    pending.push_front((id, req, attempts));
+                } else {
+                    i += 1;
+                }
+            }
+
+            while in_flight.len() < window {
+                if let Some((id, req, attempts)) = pending.pop_front() {
+                    let rid = self
+                        .swarm
+                        .behaviour_mut()
+                        .request_response
+                        .send_request(&peer, req.clone());
+                    in_flight.insert(rid, (id, req, attempts));
+                } else {
+                    break;
+                }
+            }
+
+            let idle_deadline = last_activity + Duration::from_secs(IDLE_TIMEOUT_SECS);
+            let next_retry = delayed.iter().map(|(at, _, _, _)| *at).min();
+
+            let event_opt = tokio::select! {
+                ev = self.swarm.select_next_some() => Some(ev),
+                _ = async {
+                    match next_retry {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => None,
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    anyhow::bail!(
+                        "Streaming transfer timed out after {}s idle with {} in-flight, {} delayed, and {} pending items from {}",
+                        IDLE_TIMEOUT_SECS,
+                        in_flight.len(),
+                        delayed.len(),
+                        pending.len(),
+                        peer
+                    );
+                }
+            };
+
+            let Some(event) = event_opt else {
+                continue;
+            };
+
+            match event {
+                SwarmEvent::Behaviour(ShardBehaviourEvent::RequestResponse(
+                    request_response::Event::Message {
+                        message:
+                            request_response::Message::Response {
+                                request_id,
+                                response,
+                            },
+                        ..
+                    },
+                )) => {
+                    if let Some((original_id, orig_req, attempts)) = in_flight.remove(&request_id) {
+                        last_activity = tokio::time::Instant::now();
+                        match response {
+                            ShardResponse::Manifest(data) => {
+                                on_item(original_id, data)?;
+                            }
+                            ShardResponse::Chunk(piece) => {
+                                on_item(original_id, piece.data)?;
+                            }
+                            ShardResponse::RateLimited { retry_after_ms } => {
+                                if attempts >= MAX_RATE_LIMIT_RETRIES {
+                                    anyhow::bail!(
+                                        "Peer {} rate-limited {} after {} retries",
+                                        peer,
+                                        original_id,
+                                        attempts
+                                    );
+                                }
+                                let backoff_ms = retry_after_ms
+                                    .max(100)
+                                    .saturating_mul(1u64 << attempts.min(4))
+                                    .min(10_000);
+                                delayed.push((
+                                    tokio::time::Instant::now() + Duration::from_millis(backoff_ms),
+                                    original_id,
+                                    orig_req,
+                                    attempts + 1,
+                                ));
+                            }
+                            ShardResponse::AuthDenied => {
+                                anyhow::bail!("Authentication denied by peer for: {}", original_id);
+                            }
+                            ShardResponse::NotFound => {
+                                anyhow::bail!("Object not found: {}", original_id);
+                            }
+                            _ => {
+                                anyhow::bail!("Unexpected response for: {}", original_id);
+                            }
+                        }
+                    }
+                }
+                SwarmEvent::Behaviour(ShardBehaviourEvent::RequestResponse(
+                    request_response::Event::OutboundFailure {
+                        peer: p,
+                        request_id,
+                        error,
+                        ..
+                    },
+                )) if p == peer => {
+                    if let Some((id, _, _)) = in_flight.remove(&request_id) {
+                        anyhow::bail!("Failed to fetch {}: {:?}", id, error);
+                    }
+                }
+                SwarmEvent::ConnectionClosed {
+                    peer_id,
+                    num_established: 0,
+                    cause,
+                    ..
+                } if peer_id == peer => {
+                    self.on_connection_closed(&peer_id);
+                    error!(
+                        "Connection closed to {} during streaming fetch: {:?}",
+                        peer_id, cause
+                    );
+                    anyhow::bail!(
+                        "Connection closed to {} with {} in-flight and {} pending items",
+                        peer_id,
+                        in_flight.len(),
+                        pending.len()
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn subscribe(&mut self, topic: &gossipsub::IdentTopic) -> Result<()> {

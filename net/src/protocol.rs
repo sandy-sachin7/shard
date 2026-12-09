@@ -97,6 +97,8 @@ pub enum ShardResponse {
     AuthDenied,
     /// Legacy variant retained for wire compatibility; never emitted by v2.4+ servers.
     AuthAnswer { success: bool },
+    /// Peer rate limit exceeded; caller should back off and retry after `retry_after_ms`.
+    RateLimited { retry_after_ms: u64 },
 }
 
 #[cfg(test)]

@@ -1630,6 +1630,35 @@ pub fn checkout_with_fault(
         .ops_checkout
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::with_write_op(path, "checkout", || {
+        checkout_unlocked(path, target, json, false, None, fault)
+    })
+}
+
+/// Crash-atomic checkout of a freshly pulled commit while the caller already holds
+/// the repository write lock. Advances the current branch ref if `HEAD` is symbolic,
+/// or updates detached `HEAD` directly, inside Phase 6 of the checkout journal.
+pub(crate) fn checkout_pulled_commit(path: &Path, commit_id: &str) -> Result<()> {
+    let shard_dir = path.join(".shard");
+    let previous_branch = branch::resolve_head(&shard_dir)?.0;
+    checkout_unlocked(
+        path,
+        commit_id,
+        false,
+        true,
+        previous_branch.as_deref(),
+        None,
+    )
+}
+
+pub(crate) fn checkout_unlocked(
+    path: &Path,
+    target: &str,
+    json: bool,
+    quiet: bool,
+    advance_branch: Option<&str>,
+    fault: Option<CheckoutFault>,
+) -> Result<()> {
+    {
         let shard_dir = path.join(".shard");
         if !shard_dir.exists() {
             return Err(ShardError::NotARepo.into());
@@ -1684,7 +1713,7 @@ pub fn checkout_with_fault(
         // Phase 2: Stage and verify every manifest to durable same-dir temp files via PinnedRepoDir.
         let mut staged: Vec<(String, String, String)> = Vec::with_capacity(manifests.len());
         for (idx, manifest) in manifests.iter().enumerate() {
-            if !json {
+            if !json && !quiet {
                 println!(
                     "Checking out file: {} (compression: {})",
                     manifest.name, manifest.compression
@@ -1819,7 +1848,7 @@ pub fn checkout_with_fault(
                 };
             }
 
-            if !json {
+            if !json && !quiet {
                 println!("  -> {}", dest_rel);
             }
             files.push(dest_rel.clone());
@@ -1848,6 +1877,9 @@ pub fn checkout_with_fault(
 
         let head_res: Result<()> = if matches!(fault, Some(CheckoutFault::HeadUpdate)) {
             Err(anyhow::anyhow!("injected HEAD update failure"))
+        } else if let Some(branch_name) = advance_branch {
+            branch::update_branch_ref(&shard_dir, branch_name, &commit_id)
+                .and_then(|()| branch::set_head_branch(&shard_dir, branch_name))
         } else if is_branch {
             branch::set_head_branch(&shard_dir, target)
         } else {
@@ -1878,11 +1910,11 @@ pub fn checkout_with_fault(
                     "files": files,
                 }))?
             );
-        } else {
+        } else if !quiet {
             println!("Checkout complete.");
         }
         Ok(())
-    })
+    }
 }
 
 /// Lightweight locked snapshot of repository branch, HEAD, and staged paths.

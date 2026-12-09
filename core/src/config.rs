@@ -170,6 +170,15 @@ pub fn config_get_rate_limit_max(config: &BTreeMap<String, String>) -> u32 {
         .unwrap_or(50)
 }
 
+/// Per-peer byte budget per rate-limit window (default: 512 MiB / window).
+pub fn config_get_rate_limit_max_bytes(config: &BTreeMap<String, String>) -> u64 {
+    config
+        .get("rate_limit_max_bytes")
+        .and_then(|s| s.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(512 * 1024 * 1024)
+}
+
 pub fn config_get_rate_limit_window(config: &BTreeMap<String, String>) -> u64 {
     config
         .get("rate_limit_window_secs")

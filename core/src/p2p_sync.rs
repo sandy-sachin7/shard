@@ -42,20 +42,29 @@ fn run_blocking_in_runtime<F: FnOnce()>(f: F) {
     }
 }
 
-/// Sliding-window per-peer rate limiter honoring `rate_limit_max_requests` and
-/// `rate_limit_window_secs` in both `share` and `sync`.
+/// Per-peer byte-based token bucket rate limiter (with optional request-count
+/// sliding-window mode for gossipsub announcements). Exempts loopback peers and
+/// returns an explicit retry-after backoff when exhausted instead of silent drops.
 struct PeerRateLimiter {
     max_requests: u32,
+    max_bytes: u64,
     window: Duration,
     buckets: HashMap<PeerId, VecDeque<Instant>>,
+    byte_buckets: HashMap<PeerId, (f64, Instant)>,
 }
 
 impl PeerRateLimiter {
     fn new(max_requests: u32, window_secs: u64) -> Self {
+        Self::with_bytes(max_requests, 512 * 1024 * 1024, window_secs)
+    }
+
+    fn with_bytes(max_requests: u32, max_bytes: u64, window_secs: u64) -> Self {
         Self {
             max_requests: max_requests.max(1),
+            max_bytes: max_bytes.max(1),
             window: Duration::from_secs(window_secs.max(1)),
             buckets: HashMap::new(),
+            byte_buckets: HashMap::new(),
         }
     }
 
@@ -74,6 +83,54 @@ impl PeerRateLimiter {
         }
     }
 
+    /// Check both per-peer byte token bucket and a request-count flood cap for data
+    /// requests. Returns `Ok(())` if allowed, or `Err(retry_after_ms)` with explicit
+    /// backpressure delay if exhausted. Direct loopback peers are exempt.
+    fn allow_bytes(&mut self, peer: PeerId, cost_bytes: u64, is_loopback: bool) -> Result<(), u64> {
+        if is_loopback {
+            return Ok(());
+        }
+        let now = Instant::now();
+        // Secondary request-count flood guard (at least 600 req/window so large multi-chunk
+        // transfers work while cheap 4 KiB PutChunk/Auth floods cannot spawn 100k+ tasks).
+        let cutoff = now.checked_sub(self.window).unwrap_or(now);
+        let q = self.buckets.entry(peer).or_default();
+        while q.front().is_some_and(|&ts| ts < cutoff) {
+            q.pop_front();
+        }
+        let req_cap = (self.max_requests as usize).max(600);
+        if q.len() >= req_cap {
+            let wait_ms = q
+                .front()
+                .map(|&oldest| {
+                    self.window
+                        .saturating_sub(now.saturating_duration_since(oldest))
+                        .as_millis() as u64
+                })
+                .unwrap_or(200);
+            return Err(wait_ms.clamp(50, 5_000));
+        }
+
+        let capacity = self.max_bytes as f64;
+        let refill_per_sec = capacity / self.window.as_secs_f64().max(1.0);
+        let cost = (cost_bytes.max(1) as f64).min(capacity);
+
+        let entry = self.byte_buckets.entry(peer).or_insert((capacity, now));
+        let elapsed = now.saturating_duration_since(entry.1).as_secs_f64();
+        entry.0 = (entry.0 + elapsed * refill_per_sec).min(capacity);
+        entry.1 = now;
+
+        if entry.0 >= cost {
+            entry.0 -= cost;
+            q.push_back(now);
+            Ok(())
+        } else {
+            let deficit = cost - entry.0;
+            let retry_ms = ((deficit / refill_per_sec) * 1000.0).ceil() as u64;
+            Err(retry_ms.clamp(50, 5_000))
+        }
+    }
+
     fn prune_stale(&mut self) {
         let now = Instant::now();
         let cutoff = now.checked_sub(self.window).unwrap_or(now);
@@ -83,6 +140,40 @@ impl PeerRateLimiter {
             }
             !q.is_empty()
         });
+        let byte_cutoff = now
+            .checked_sub(self.window.saturating_mul(2))
+            .unwrap_or(now);
+        self.byte_buckets
+            .retain(|_, (_, last)| *last >= byte_cutoff);
+    }
+}
+
+fn is_loopback_multiaddr(addr: &Multiaddr) -> bool {
+    let mut has_loopback = false;
+    for p in addr.iter() {
+        match p {
+            // Never exempt remote peers arriving through a local circuit relay.
+            shard_net::libp2p::multiaddr::Protocol::P2pCircuit => return false,
+            shard_net::libp2p::multiaddr::Protocol::Ip4(ip) if ip.is_loopback() => {
+                has_loopback = true;
+            }
+            shard_net::libp2p::multiaddr::Protocol::Ip6(ip) if ip.is_loopback() => {
+                has_loopback = true;
+            }
+            _ => {}
+        }
+    }
+    has_loopback
+}
+
+fn request_byte_cost(request: &shard_net::protocol::ShardRequest) -> u64 {
+    match request {
+        shard_net::protocol::ShardRequest::PutChunk(piece) => piece.data.len().max(4096) as u64,
+        // Estimate 4 MiB per GetChunk and 64 KiB per GetManifest/auth for token-bucket accounting.
+        shard_net::protocol::ShardRequest::GetChunk(_) => 4 * 1024 * 1024,
+        shard_net::protocol::ShardRequest::GetManifest(_) => 64 * 1024,
+        shard_net::protocol::ShardRequest::Authenticate { .. }
+        | shard_net::protocol::ShardRequest::AuthAnswer { .. } => 4096,
     }
 }
 
@@ -338,7 +429,10 @@ pub async fn share(path: &Path, listen_addr: &str, json: bool) -> Result<()> {
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(30));
-    let mut rate_limiter = PeerRateLimiter::new(rate_limit_max, rate_limit_window);
+    let rate_limit_max_bytes = config::config_get_rate_limit_max_bytes(&config);
+    let mut rate_limiter =
+        PeerRateLimiter::with_bytes(rate_limit_max, rate_limit_max_bytes, rate_limit_window);
+    let mut loopback_peers: HashSet<PeerId> = HashSet::new();
     let gc_task = crate::gc::GcTaskHandle::spawn_if_enabled(path);
 
     let res = loop {
@@ -462,8 +556,15 @@ pub async fn share(path: &Path, listen_addr: &str, json: bool) -> Result<()> {
                             },
                         ),
                     ) => {
-                        if !rate_limiter.allow(peer) {
-                            warn!("Dropping request from {} in share: rate limit exceeded", peer);
+                        let cost = request_byte_cost(&request);
+                        if let Err(retry_after_ms) =
+                            rate_limiter.allow_bytes(peer, cost, loopback_peers.contains(&peer))
+                        {
+                            warn!(
+                                "Rate-limiting request from {} in share (retry_after={}ms)",
+                                peer, retry_after_ms
+                            );
+                            node.send_rate_limited(channel, retry_after_ms);
                         } else {
                             // `PutChunk` takes a blocking repo write guard; do not
                             // stall the runtime while another task owns it.
@@ -472,8 +573,11 @@ pub async fn share(path: &Path, listen_addr: &str, json: bool) -> Result<()> {
                             });
                         }
                     }
-                    shard_net::libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    shard_net::libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         debug!("Connection established with {}", peer_id);
+                        if is_loopback_multiaddr(endpoint.get_remote_address()) {
+                            loopback_peers.insert(peer_id);
+                        }
                         node.swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
                         if let Some(ref head) = branch::resolve_head(&shard_dir)?.1 {
                             let (fc, ts) = commit_stats(&provider.store, head).unwrap_or_default();
@@ -492,6 +596,7 @@ pub async fn share(path: &Path, listen_addr: &str, json: bool) -> Result<()> {
                         }
                     }
                     shard_net::libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                        loopback_peers.remove(&peer_id);
                         node.on_connection_closed(&peer_id);
                     }
                     _ => {}
@@ -608,8 +713,11 @@ pub async fn sync(path: &Path, json: bool) -> Result<()> {
     };
 
     let mut interval = tokio::time::interval(Duration::from_secs(3));
-    let mut rate_limiter = PeerRateLimiter::new(rate_limit_max, rate_limit_window);
+    let rate_limit_max_bytes = config::config_get_rate_limit_max_bytes(&config);
+    let mut rate_limiter =
+        PeerRateLimiter::with_bytes(rate_limit_max, rate_limit_max_bytes, rate_limit_window);
     let mut announce_limiter = PeerRateLimiter::new(10, rate_limit_window);
+    let mut loopback_peers: HashSet<PeerId> = HashSet::new();
     let in_flight_pulls: Arc<parking_lot::Mutex<HashSet<String>>> =
         Arc::new(parking_lot::Mutex::new(HashSet::new()));
     let pull_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_AUTO_PULLS));
@@ -792,8 +900,15 @@ pub async fn sync(path: &Path, json: bool) -> Result<()> {
                             },
                         ),
                     ) => {
-                        if !rate_limiter.allow(peer) {
-                            warn!("Dropping request from {}: rate limit exceeded", peer);
+                        let cost = request_byte_cost(&request);
+                        if let Err(retry_after_ms) =
+                            rate_limiter.allow_bytes(peer, cost, loopback_peers.contains(&peer))
+                        {
+                            warn!(
+                                "Rate-limiting request from {} in sync (retry_after={}ms)",
+                                peer, retry_after_ms
+                            );
+                            node.send_rate_limited(channel, retry_after_ms);
                         } else {
                             // `PutChunk` acquires a blocking repo write guard. Keep the
                             // event-loop worker from blocking the runtime while an
@@ -817,6 +932,10 @@ pub async fn sync(path: &Path, json: bool) -> Result<()> {
                     }
                     shard_net::libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         debug!("Connection established with {}", peer_id);
+                        let remote_addr = endpoint.get_remote_address();
+                        if is_loopback_multiaddr(remote_addr) {
+                            loopback_peers.insert(peer_id);
+                        }
                         if let shard_net::libp2p::core::ConnectedPoint::Dialer { address, .. } = &endpoint {
                             address_book.entry(peer_id).or_default().push(address.clone());
                         }
@@ -838,6 +957,7 @@ pub async fn sync(path: &Path, json: bool) -> Result<()> {
                         }
                     }
                     shard_net::libp2p::swarm::SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                        loopback_peers.remove(&peer_id);
                         node.on_connection_closed(&peer_id);
                     }
                     _ => {}
@@ -946,9 +1066,18 @@ async fn pull_inner(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let manifest_results = node
-        .request_parallel(&multiaddr, peer_id, manifest_requests)
-        .await?;
+    let mut manifest_results: Vec<(String, Vec<u8>)> = Vec::with_capacity(manifest_requests.len());
+    node.request_stream(
+        &multiaddr,
+        peer_id,
+        manifest_requests,
+        8,
+        |manifest_id, manifest_data| {
+            manifest_results.push((manifest_id, manifest_data));
+            Ok(())
+        },
+    )
+    .await?;
 
     let mut all_chunk_ids: Vec<String> = Vec::new();
     let mut file_manifests: Vec<FileManifest> = Vec::new();
@@ -1018,14 +1147,23 @@ async fn pull_inner(
         println!("Recovered {} chunks from partial transfer", recovered);
     }
 
-    // 4. Fetch all missing chunks
+    // 4. Stream all missing chunks with bounded concurrency (no full-artifact RAM buffering)
     let mut seen_needed = HashSet::new();
     let needed_chunks: Vec<String> = all_chunk_ids
         .into_iter()
         .filter(|id| seen_needed.insert(id.clone()) && !store.has_chunk(id))
         .collect();
 
+    // Pin commit and manifests so concurrent GC cannot collect them during transfer.
+    crate::inbound_pins::pin_object(&shard_dir, commit_id)?;
+    for mid in &commit.manifests {
+        crate::inbound_pins::pin_object(&shard_dir, mid)?;
+    }
+
     if !needed_chunks.is_empty() {
+        const DEFAULT_PULL_CONCURRENCY: usize = 8;
+        const FLUSH_INTERVAL: usize = 16;
+
         if !json && !from_sync {
             println!("Fetching {} chunks...", needed_chunks.len());
         }
@@ -1038,35 +1176,50 @@ async fn pull_inner(
                 )
             })
             .collect();
-        let chunk_results = node
-            .request_parallel(&multiaddr, peer_id, chunk_requests)
-            .await?;
-
-        for (chunk_id, chunk_data) in &chunk_results {
-            let fallback_comp = chunk_compression
-                .get(chunk_id)
-                .copied()
-                .unwrap_or(Compression::None);
-            // Verify decrypted + decompressed plaintext hashes to `chunk_id`!
-            let plaintext =
-                chunk_codec::decode_chunk(chunk_id, chunk_data, fallback_comp, cipher.as_ref())?;
-            let hash = blake3::hash(&plaintext);
-            // Persist partial first, then store
-            partial.save_chunk(chunk_id, chunk_data)?;
-            store.put_chunk(&Chunk {
-                hash,
-                data: chunk_data.clone(),
-                offset: 0,
-            })?;
-        }
+        let mut written_since_flush = 0usize;
+        node.request_stream(
+            &multiaddr,
+            peer_id,
+            chunk_requests,
+            DEFAULT_PULL_CONCURRENCY,
+            |chunk_id, chunk_data| {
+                let fallback_comp = chunk_compression
+                    .get(&chunk_id)
+                    .copied()
+                    .unwrap_or(Compression::None);
+                // Verify decrypted + decompressed plaintext hashes to `chunk_id`!
+                let plaintext = chunk_codec::decode_chunk(
+                    &chunk_id,
+                    &chunk_data,
+                    fallback_comp,
+                    cipher.as_ref(),
+                )?;
+                let hash = blake3::hash(&plaintext);
+                // Persist partial first, then store immediately so RAM stays O(window * chunk_size).
+                partial.save_chunk(&chunk_id, &chunk_data)?;
+                store.put_chunk(&Chunk {
+                    hash,
+                    data: chunk_data,
+                    offset: 0,
+                })?;
+                written_since_flush += 1;
+                if written_since_flush >= FLUSH_INTERVAL {
+                    store.flush()?;
+                    written_since_flush = 0;
+                }
+                Ok(())
+            },
+        )
+        .await?;
     }
 
     store.flush()?;
+    drop(store);
 
-    // 5. Stream-reconstruct all files safely (no full-file RAM buffering, safe_repo_join enforced)
-    for manifest in &file_manifests {
-        repo::stream_manifest_to_file(&store, manifest, path, cipher.as_ref())?;
-        if !json && !from_sync {
+    // 5. Rejoin the crash-atomic descriptor-pinned checkout journal and update HEAD / branch ref.
+    repo::checkout_pulled_commit(path, commit_id)?;
+    if !json && !from_sync {
+        for manifest in &file_manifests {
             println!(
                 "Reconstructed file: {} ({} bytes)",
                 manifest.name, manifest.size
@@ -1284,5 +1437,33 @@ mod tests {
             ran = true;
         });
         assert!(ran);
+    }
+
+    #[test]
+    fn byte_rate_limiter_allows_large_transfers_exempts_loopback_and_returns_backoff() {
+        let peer = PeerId::random();
+        // 16 MiB budget per 60s window
+        let mut limiter = PeerRateLimiter::with_bytes(50, 16 * 1024 * 1024, 60);
+
+        // 4 x 4 MiB chunks fit in the 16 MiB burst budget
+        for _ in 0..4 {
+            assert!(limiter.allow_bytes(peer, 4 * 1024 * 1024, false).is_ok());
+        }
+        // 5th 4 MiB chunk gets explicit retry_after_ms backpressure (not silent drop)
+        let backoff = limiter.allow_bytes(peer, 4 * 1024 * 1024, false);
+        assert!(backoff.is_err());
+        assert!(backoff.unwrap_err() >= 50);
+
+        // Loopback peers are exempt regardless of exhausted bucket
+        assert!(limiter.allow_bytes(peer, 4 * 1024 * 1024, true).is_ok());
+
+        let loopback_v4: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let loopback_v6: Multiaddr = "/ip6/::1/tcp/4001".parse().unwrap();
+        let remote_v4: Multiaddr = "/ip4/203.0.113.10/tcp/4001".parse().unwrap();
+        let relayed: Multiaddr = "/ip4/127.0.0.1/tcp/4001/p2p-circuit".parse().unwrap();
+        assert!(is_loopback_multiaddr(&loopback_v4));
+        assert!(is_loopback_multiaddr(&loopback_v6));
+        assert!(!is_loopback_multiaddr(&remote_v4));
+        assert!(!is_loopback_multiaddr(&relayed));
     }
 }
