@@ -36,7 +36,7 @@ time = { version = "0.3.47", features = ["formatting"] }
 tar = "0.4"
 rusqlite = { version = "0.42", features = ["bundled"] }
 aes-gcm = "0.10"
-rand = "0.8"
+rand = "0.10"
 similar = "2"
 ciborium = "0.2"
 argon2 = "0.5"
