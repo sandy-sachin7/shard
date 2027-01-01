@@ -176,6 +176,15 @@ pub trait ShardContentProvider {
     fn has_object(&self, id: &str) -> bool {
         self.get_chunk(id).is_some()
     }
+    /// Return the subset of `ids` that are valid object IDs and not currently held locally.
+    /// Providers that support concurrent GC may override this to check and pin present objects
+    /// atomically under a repository lock before replying.
+    fn missing_objects(&self, ids: &[String]) -> Vec<String> {
+        ids.iter()
+            .filter(|id| is_valid_object_id(id) && !self.has_object(id))
+            .cloned()
+            .collect()
+    }
     fn put_chunk(&mut self, id: &str, data: &[u8]) -> bool;
     /// Verify that `signature` over the domain-separated `challenge_payload` was produced
     /// by the holder of `public_key` AND (when auth is required) that `public_key` is authorized.
@@ -387,11 +396,8 @@ impl Node {
                     return;
                 }
                 const MAX_HAVE_BATCH: usize = 1024;
-                let missing: Vec<String> = ids
-                    .into_iter()
-                    .take(MAX_HAVE_BATCH)
-                    .filter(|id| is_valid_object_id(id) && !provider.has_object(id))
-                    .collect();
+                let batch: Vec<String> = ids.into_iter().take(MAX_HAVE_BATCH).collect();
+                let missing = provider.missing_objects(&batch);
                 let _ = self
                     .swarm
                     .behaviour_mut()

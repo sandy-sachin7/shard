@@ -27,6 +27,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 const MAX_CONCURRENT_AUTO_PULLS: usize = 4;
+const MAX_SERVED_CHUNK_BYTES: usize = crate::chunker::MAX_CHUNK_SIZE + 64 * 1024;
 
 /// Execute a blocking closure with `tokio::task::block_in_place` when running on a
 /// multi-threaded Tokio runtime, falling back gracefully on `CurrentThread` runtimes
@@ -129,6 +130,26 @@ impl PeerRateLimiter {
             let retry_ms = ((deficit / refill_per_sec) * 1000.0).ceil() as u64;
             Err(retry_ms.clamp(50, 5_000))
         }
+    }
+
+    /// Deduct any bytes served above the upfront estimate (e.g. a `GetChunk` larger than 4 MiB).
+    /// Allows the bucket to go negative so subsequent requests see accurate backpressure.
+    fn charge_excess_bytes(
+        &mut self,
+        peer: PeerId,
+        estimated_bytes: u64,
+        actual_bytes: u64,
+        is_loopback: bool,
+    ) {
+        if is_loopback || actual_bytes <= estimated_bytes {
+            return;
+        }
+        let excess = (actual_bytes - estimated_bytes) as f64;
+        let capacity = self.max_bytes as f64;
+        let now = Instant::now();
+        let entry = self.byte_buckets.entry(peer).or_insert((capacity, now));
+        entry.0 = (entry.0 - excess).max(-capacity);
+        entry.1 = now;
     }
 
     fn prune_stale(&mut self) {
@@ -253,10 +274,44 @@ fn format_peer_multiaddr(addr: &Multiaddr, peer: &PeerId) -> String {
     }
 }
 
+fn handle_incoming_request(
+    node: &mut shard_net::p2p::Node,
+    peer: &PeerId,
+    provider: &mut RepoProvider,
+    rate_limiter: &mut PeerRateLimiter,
+    is_loopback: bool,
+    request: shard_net::protocol::ShardRequest,
+    channel: shard_net::libp2p::request_response::ResponseChannel<
+        shard_net::protocol::ShardResponse,
+    >,
+) {
+    let cost = request_byte_cost(&request);
+    let is_get_chunk = matches!(request, shard_net::protocol::ShardRequest::GetChunk(_));
+    if let Err(retry_after_ms) = rate_limiter.allow_bytes(*peer, cost, is_loopback) {
+        warn!(
+            "Rate-limiting request from {} (retry_after={}ms)",
+            peer, retry_after_ms
+        );
+        node.send_rate_limited(channel, retry_after_ms);
+        return;
+    }
+    provider.last_served_bytes.set(0);
+    // `PutChunk` and `HaveObjects` take a blocking repo write guard; do not
+    // stall the runtime while another task owns it.
+    run_blocking_in_runtime(|| {
+        node.serve_request(peer, provider, request, channel);
+    });
+    if is_get_chunk {
+        let actual = provider.last_served_bytes.get();
+        rate_limiter.charge_excess_bytes(*peer, cost, actual, is_loopback);
+    }
+}
+
 struct RepoProvider {
     store: Store,
     shard_dir: PathBuf,
     cipher: Option<RepoCipher>,
+    last_served_bytes: std::cell::Cell<u64>,
 }
 
 impl shard_net::p2p::ShardContentProvider for RepoProvider {
@@ -286,11 +341,57 @@ impl shard_net::p2p::ShardContentProvider for RepoProvider {
 
     fn get_chunk(&self, id: &str) -> Option<Vec<u8>> {
         validate_object_id(id).ok()?;
-        self.store.get_chunk(id).ok()
+        let data = self.store.get_chunk(id).ok()?;
+        if data.len() > MAX_SERVED_CHUNK_BYTES {
+            warn!(
+                "Refusing to serve oversized chunk {} ({} bytes > {} cap)",
+                id,
+                data.len(),
+                MAX_SERVED_CHUNK_BYTES
+            );
+            return None;
+        }
+        self.last_served_bytes.set(data.len() as u64);
+        Some(data)
     }
 
     fn has_object(&self, id: &str) -> bool {
-        validate_object_id(id).is_ok() && self.store.has_chunk(id)
+        if validate_object_id(id).is_err() {
+            return false;
+        }
+        self.missing_objects(&[id.to_string()]).is_empty()
+    }
+
+    fn missing_objects(&self, ids: &[String]) -> Vec<String> {
+        let Some(repo_root) = self.shard_dir.parent() else {
+            return ids
+                .iter()
+                .filter(|id| validate_object_id(id).is_ok())
+                .cloned()
+                .collect();
+        };
+        let mut missing = Vec::new();
+        let res = crate::with_write_op(repo_root, "p2p_have_objects", || {
+            for id in ids {
+                if validate_object_id(id).is_err() {
+                    continue;
+                }
+                if self.store.has_chunk(id) {
+                    crate::inbound_pins::pin_object(&self.shard_dir, id)?;
+                } else {
+                    missing.push(id.clone());
+                }
+            }
+            Ok(())
+        });
+        if res.is_err() {
+            return ids
+                .iter()
+                .filter(|id| validate_object_id(id).is_ok())
+                .cloned()
+                .collect();
+        }
+        missing
     }
 
     fn put_chunk(&mut self, id: &str, data: &[u8]) -> bool {
@@ -409,6 +510,7 @@ pub async fn share(path: &Path, listen_addr: &str, json: bool) -> Result<()> {
         store,
         shard_dir: shard_dir.clone(),
         cipher,
+        last_served_bytes: std::cell::Cell::new(0),
     };
 
     let publish_ann = |node: &mut shard_net::p2p::Node, ann: &shard_net::protocol::Announcement| {
@@ -561,22 +663,15 @@ pub async fn share(path: &Path, listen_addr: &str, json: bool) -> Result<()> {
                             },
                         ),
                     ) => {
-                        let cost = request_byte_cost(&request);
-                        if let Err(retry_after_ms) =
-                            rate_limiter.allow_bytes(peer, cost, loopback_peers.contains(&peer))
-                        {
-                            warn!(
-                                "Rate-limiting request from {} in share (retry_after={}ms)",
-                                peer, retry_after_ms
-                            );
-                            node.send_rate_limited(channel, retry_after_ms);
-                        } else {
-                            // `PutChunk` takes a blocking repo write guard; do not
-                            // stall the runtime while another task owns it.
-                            run_blocking_in_runtime(|| {
-                                node.serve_request(&peer, &mut provider, request, channel);
-                            });
-                        }
+                        handle_incoming_request(
+                            &mut node,
+                            &peer,
+                            &mut provider,
+                            &mut rate_limiter,
+                            loopback_peers.contains(&peer),
+                            request,
+                            channel,
+                        );
                     }
                     shard_net::libp2p::swarm::SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
                         debug!("Connection established with {}", peer_id);
@@ -715,6 +810,7 @@ pub async fn sync(path: &Path, json: bool) -> Result<()> {
         store,
         shard_dir: shard_dir.clone(),
         cipher,
+        last_served_bytes: std::cell::Cell::new(0),
     };
 
     let mut interval = tokio::time::interval(Duration::from_secs(3));
@@ -905,23 +1001,15 @@ pub async fn sync(path: &Path, json: bool) -> Result<()> {
                             },
                         ),
                     ) => {
-                        let cost = request_byte_cost(&request);
-                        if let Err(retry_after_ms) =
-                            rate_limiter.allow_bytes(peer, cost, loopback_peers.contains(&peer))
-                        {
-                            warn!(
-                                "Rate-limiting request from {} in sync (retry_after={}ms)",
-                                peer, retry_after_ms
-                            );
-                            node.send_rate_limited(channel, retry_after_ms);
-                        } else {
-                            // `PutChunk` acquires a blocking repo write guard. Keep the
-                            // event-loop worker from blocking the runtime while an
-                            // auto-pull owns that guard across network awaits.
-                            run_blocking_in_runtime(|| {
-                                node.serve_request(&peer, &mut provider, request, channel);
-                            });
-                        }
+                        handle_incoming_request(
+                            &mut node,
+                            &peer,
+                            &mut provider,
+                            &mut rate_limiter,
+                            loopback_peers.contains(&peer),
+                            request,
+                            channel,
+                        );
                     }
                     shard_net::libp2p::swarm::SwarmEvent::Behaviour(
                         shard_net::p2p::ShardBehaviourEvent::Identify(
@@ -1465,6 +1553,7 @@ mod tests {
             store,
             shard_dir: shard_dir.clone(),
             cipher: None,
+            last_served_bytes: std::cell::Cell::new(0),
         };
         let plaintext = b"an incoming object that is not yet checked out";
         let object_id = blake3::hash(plaintext).to_hex().to_string();
@@ -1515,5 +1604,71 @@ mod tests {
         assert!(is_loopback_multiaddr(&loopback_v6));
         assert!(!is_loopback_multiaddr(&remote_v4));
         assert!(!is_loopback_multiaddr(&relayed));
+    }
+
+    #[test]
+    fn have_objects_pins_claimed_objects_against_gc() {
+        let temp = tempfile::tempdir().unwrap();
+        repo::init(temp.path(), "flat", "none", "fixed", None, false, false).unwrap();
+        let shard_dir = temp.path().join(".shard");
+        let store = Store::open(&shard_dir).unwrap();
+        let plaintext = b"object present before HaveObjects without an inbound pin";
+        let object_id = blake3::hash(plaintext).to_hex().to_string();
+        let hash = blake3::hash(plaintext);
+        let wire_data =
+            chunk_codec::encode_chunk(&object_id, plaintext, Compression::None, None).unwrap();
+        store
+            .put_chunk(&Chunk {
+                hash,
+                data: wire_data.clone(),
+                offset: 0,
+            })
+            .unwrap();
+        store.flush().unwrap();
+
+        let provider = RepoProvider {
+            store,
+            shard_dir: shard_dir.clone(),
+            cipher: None,
+            last_served_bytes: std::cell::Cell::new(0),
+        };
+        let missing_id = "b".repeat(64);
+        let missing = provider.missing_objects(&[object_id.clone(), missing_id.clone()]);
+        assert_eq!(missing, vec![missing_id]);
+        assert!(crate::inbound_pins::active_object_ids(&shard_dir)
+            .unwrap()
+            .contains(&object_id));
+
+        crate::gc::gc(temp.path(), false).unwrap();
+        assert_eq!(provider.store.get_chunk(&object_id).unwrap(), wire_data);
+    }
+
+    #[test]
+    fn byte_rate_limiter_charges_actual_size_for_chunks_over_4mib() {
+        let peer = PeerId::random();
+        let mib = 1024 * 1024u64;
+        // 16 MiB budget per 60s window
+        let mut limiter = PeerRateLimiter::with_bytes(50, 16 * mib, 60);
+
+        // Two 10 MiB GetChunk responses total 20 MiB (> 16 MiB budget).
+        // Charging only the 4 MiB estimate would wrongly allow four responses.
+        let est = request_byte_cost(&shard_net::protocol::ShardRequest::GetChunk("a".repeat(64)));
+        assert_eq!(est, 4 * mib);
+
+        assert!(limiter.allow_bytes(peer, est, false).is_ok());
+        limiter.charge_excess_bytes(peer, est, 10 * mib, false);
+
+        assert!(limiter.allow_bytes(peer, est, false).is_ok());
+        limiter.charge_excess_bytes(peer, est, 10 * mib, false);
+
+        // Bucket is now negative (-4 MiB), so the 3rd request must be rate-limited.
+        let backoff = limiter.allow_bytes(peer, est, false);
+        assert!(backoff.is_err());
+
+        // Loopback peers remain exempt from excess charging.
+        let lo_peer = PeerId::random();
+        assert!(limiter.allow_bytes(lo_peer, est, true).is_ok());
+        limiter.charge_excess_bytes(lo_peer, est, 10 * mib, true);
+        assert!(limiter.allow_bytes(lo_peer, est, true).is_ok());
     }
 }

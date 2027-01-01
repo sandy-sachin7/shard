@@ -1961,6 +1961,7 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
 
         let config = crate::load_config(&shard_dir)?;
         let fmt = MetadataFormat::from_config(&config);
+        let chunker_mode = chunker::ChunkerMode::from_config(&config);
 
         let (current_branch, head_commit) = branch::resolve_head(&shard_dir)?;
         let commit_id = head_commit.clone();
@@ -2006,7 +2007,7 @@ pub fn status(path: &Path, json: bool, porcelain: bool) -> Result<()> {
                                 }
                             } else if !index.files.contains_key(&manifest.name)
                                 && !index.removed.contains(&manifest.name)
-                                && is_tracked_file_modified(&file_path, &manifest)
+                                && is_tracked_file_modified(&file_path, &manifest, &chunker_mode)
                             {
                                 modified.push(manifest.name.clone());
                             }
@@ -2126,8 +2127,13 @@ fn is_binary_bytes(data: &[u8]) -> bool {
 }
 
 /// Detect whether a tracked file in the working tree differs from its committed manifest.
-/// Fast path checks file size; for same-size single-chunk files verifies BLAKE3 hash.
-fn is_tracked_file_modified(file_path: &Path, manifest: &FileManifest) -> bool {
+/// Fast path checks file size; for same-size files verifies BLAKE3 hashes (single-pass for
+/// single-chunk files, streaming through the repo chunker with early exit for multi-chunk files).
+fn is_tracked_file_modified(
+    file_path: &Path,
+    manifest: &FileManifest,
+    chunker_mode: &chunker::ChunkerMode,
+) -> bool {
     let Ok(meta) = fs::metadata(file_path) else {
         return false;
     };
@@ -2139,6 +2145,34 @@ fn is_tracked_file_modified(file_path: &Path, manifest: &FileManifest) -> bool {
             let mut hasher = blake3::Hasher::new();
             if std::io::copy(&mut f, &mut hasher).is_ok() {
                 return hasher.finalize().to_hex().as_str() != manifest.chunks[0].as_str();
+            }
+        }
+    } else if manifest.chunks.len() > 1 {
+        if let Ok(f) = fs::File::open(file_path) {
+            let mut chunker = match chunker_mode {
+                chunker::ChunkerMode::Fixed { chunk_size } => {
+                    chunker::Chunker::new_fixed(Box::new(f), *chunk_size)
+                }
+                chunker::ChunkerMode::FastCdc { min, avg, max } => {
+                    chunker::Chunker::new_fastcdc(Box::new(f), *min, *avg, *max)
+                }
+            };
+            let mut idx = 0usize;
+            loop {
+                match chunker.next_chunk() {
+                    Ok(Some(chunk)) => {
+                        let expected = match manifest.chunks.get(idx) {
+                            Some(h) => h.as_str(),
+                            None => return true,
+                        };
+                        if chunk.hash.to_hex().as_str() != expected {
+                            return true;
+                        }
+                        idx += 1;
+                    }
+                    Ok(None) => return idx != manifest.chunks.len(),
+                    Err(_) => return false,
+                }
             }
         }
     }
@@ -2762,4 +2796,61 @@ pub(crate) fn write_config_atomic(
     let data = metadata::serialize(config, &fmt)?;
     atomic_write(&shard_dir.join("config.json"), &data)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_detects_same_size_edit_in_multi_chunk_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let chunk_size = 1024u64;
+        init(
+            temp.path(),
+            "flat",
+            "none",
+            "fixed",
+            Some(chunk_size),
+            false,
+            false,
+        )
+        .unwrap();
+
+        let file_path = temp.path().join("multi.bin");
+        let original = vec![0x41u8; (chunk_size as usize) * 3 + 17];
+        fs::write(&file_path, &original).unwrap();
+
+        add(temp.path(), &file_path, false).unwrap();
+        commit(temp.path(), "initial", "tester", false).unwrap();
+
+        let shard_dir = temp.path().join(".shard");
+        let config = crate::load_config(&shard_dir).unwrap();
+        let chunker_mode = chunker::ChunkerMode::from_config(&config);
+        let store = Store::open(&shard_dir).unwrap();
+        let head = branch::resolve_head(&shard_dir).unwrap().1.unwrap();
+        let head_commit = load_commit(&store, &head).unwrap();
+        let manifest_data = store.get_chunk(&head_commit.manifests[0]).unwrap();
+        let manifest: FileManifest = metadata::deserialize(&manifest_data).unwrap();
+        assert!(manifest.chunks.len() > 1);
+
+        // Unchanged file must not be reported modified.
+        assert!(!is_tracked_file_modified(
+            &file_path,
+            &manifest,
+            &chunker_mode
+        ));
+
+        // Flip 1 byte in the second chunk while preserving total file size.
+        let mut flipped = original;
+        flipped[chunk_size as usize + 5] ^= 0x01;
+        assert_eq!(flipped.len(), manifest.size as usize);
+        fs::write(&file_path, &flipped).unwrap();
+
+        assert!(is_tracked_file_modified(
+            &file_path,
+            &manifest,
+            &chunker_mode
+        ));
+    }
 }
