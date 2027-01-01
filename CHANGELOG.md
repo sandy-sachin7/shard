@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.7.0 (2027-01-02) — Streaming P2P Sync, Have/Want Dedup & FastCDC Default
+
+### Added
+- **Bounded Streaming P2P Pull & Byte-Metered Backpressure (`core/src/p2p_sync.rs`, `net/src/p2p.rs`)**: Streams incoming P2P chunks directly to storage with bounded concurrency, atomic checkout ref updates, and byte-metered `GetChunk` rate limiting charged on actual served bytes.
+- **Have/Want Push Dedup with GC-Safe Pinning**: Negotiates missing objects before transfer and durably pins claimed present objects under the repo write lock so concurrent GC cannot delete objects mid-push.
+- **CLI & Storage Ergonomics (`core/src/repo.rs`)**: Added `rm`/`unstage`, multi-chunk content-verified modified `status` (catching same-size edits), binary `diff` detection, 8-byte header peek on dedup hits, and `FastCDC` as the default chunker.
+
 ## v2.6.0 (2026-11-28) — Descriptor-Pinned Filesystem Ops & Hard-Kill Crash Recovery
 
 ### Added
